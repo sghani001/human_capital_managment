@@ -8,12 +8,19 @@ import {
   HcmInsufficientBalanceError,
   HcmValidationError,
 } from './hcm.client';
+import { HcmCircuitService } from './hcm-circuit.service';
 
 describe('HcmClient', () => {
   const originalBaseUrl = process.env.HCM_BASE_URL;
+  const originalCircuit = process.env.HCM_CIRCUIT_ENABLED;
 
   afterEach(() => {
     process.env.HCM_BASE_URL = originalBaseUrl;
+    process.env.HCM_CIRCUIT_ENABLED = originalCircuit;
+  });
+
+  beforeEach(() => {
+    process.env.HCM_CIRCUIT_ENABLED = 'false';
   });
 
   it('throws when HCM_BASE_URL is missing', async () => {
@@ -21,7 +28,11 @@ describe('HcmClient', () => {
 
     const http = { get: jest.fn(), post: jest.fn() } as unknown as HttpService;
     const moduleRef = await Test.createTestingModule({
-      providers: [HcmClient, { provide: HttpService, useValue: http }],
+      providers: [
+        HcmClient,
+        HcmCircuitService,
+        { provide: HttpService, useValue: http },
+      ],
     }).compile();
 
     const client = moduleRef.get(HcmClient);
@@ -39,7 +50,11 @@ describe('HcmClient', () => {
     } as unknown as HttpService;
 
     const moduleRef = await Test.createTestingModule({
-      providers: [HcmClient, { provide: HttpService, useValue: http }],
+      providers: [
+        HcmClient,
+        HcmCircuitService,
+        { provide: HttpService, useValue: http },
+      ],
     }).compile();
 
     const client = moduleRef.get(HcmClient);
@@ -67,7 +82,11 @@ describe('HcmClient', () => {
     } as unknown as HttpService;
 
     const moduleRef = await Test.createTestingModule({
-      providers: [HcmClient, { provide: HttpService, useValue: http }],
+      providers: [
+        HcmClient,
+        HcmCircuitService,
+        { provide: HttpService, useValue: http },
+      ],
     }).compile();
 
     const client = moduleRef.get(HcmClient);

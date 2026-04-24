@@ -29,7 +29,9 @@ export class HcmClient {
     const raw = process.env.HCM_BASE_URL;
     if (!raw?.trim()) {
       throw new ServiceUnavailableException(
-        'HCM_BASE_URL is not configured; cannot validate balances against HCM',
+        'HCM_BASE_URL is not set. Export it to your HCM or local mock base URL, e.g. ' +
+          'HCM_BASE_URL=http://127.0.0.1:3333. Start a mock: `node hcm-mock-server.cjs` (repo root) or `npm run hcm:mock`. ' +
+          'Cached-only GET /time-off/balances (no syncFromHcm) after batch/seed does not need HCM.',
       );
     }
     return raw.replace(/\/$/, '');
