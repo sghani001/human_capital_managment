@@ -5,3 +5,4 @@ coverage
 *.sqlite-journal
 .env
 .DS_Store
+wizdaa-assessment-submission.zip
