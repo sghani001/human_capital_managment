@@ -1,0 +1,110 @@
+Generated (UTC): 2026-04-24 16:10:15
+
+
+> wizdaa-assessment@0.0.1 build
+> nest build
+
+
+> wizdaa-assessment@0.0.1 lint:ci
+> eslint "{src,apps,libs,test}/**/*.ts"
+
+
+
+> wizdaa-assessment@0.0.1 test
+> jest --verbose --no-coverage
+
+
+
+> wizdaa-assessment@0.0.1 test:e2e
+> jest --config ./test/jest-e2e.json --runInBand --verbose --no-coverage
+
+
+
+> wizdaa-assessment@0.0.1 test:scenarios
+> jest --config ./test/jest-scenarios.json --runInBand --verbose --no-coverage
+
+
+
+> wizdaa-assessment@0.0.1 test:cov
+> jest --coverage
+
+---------------------------------|---------|----------|---------|---------|----------------------------------
+File                             | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s                
+---------------------------------|---------|----------|---------|---------|----------------------------------
+All files                        |    39.5 |    35.37 |    36.5 |   38.18 |                                  
+ src                             |   25.92 |        0 |      50 |   21.73 |                                  
+  app.module.ts                  |       0 |        0 |     100 |       0 | 1-21                             
+  health.controller.ts           |     100 |      100 |     100 |     100 |                                  
+  main.ts                        |       0 |        0 |       0 |       0 | 1-31                             
+ src/hcm-mock                    |       0 |        0 |       0 |       0 |                                  
+  hcm-mock-server.ts             |       0 |        0 |       0 |       0 | 1-135                            
+  run-dev-mock.ts                |       0 |        0 |       0 |       0 | 1-28                             
+ src/seed                        |       0 |        0 |       0 |       0 |                                  
+  demo-balances.ts               |       0 |      100 |       0 |       0 | 5-54                             
+  run-seed.ts                    |       0 |      100 |       0 |       0 | 1-19                             
+  seed.module.ts                 |       0 |      100 |     100 |       0 | 1-9                              
+  seed.service.ts                |       0 |        0 |       0 |       0 | 1-22                             
+ src/time-off                    |   49.78 |       48 |    60.6 |   48.16 |                                  
+  hcm-circuit.service.ts         |      95 |    83.33 |   83.33 |   94.44 | 38                               
+  hcm.client.ts                  |   75.86 |    64.86 |   88.88 |      75 | 52-53,77-78,90-102,114,131-136   
+  time-off.controller.ts         |   78.94 |       75 |   33.33 |   76.47 | 53,64,71,82                      
+  time-off.module.ts             |       0 |      100 |     100 |       0 | 1-21                             
+  time-off.service.ts            |   30.25 |    26.56 |   41.66 |   28.44 | 50-56,81-230,236,254-265,277-299 
+ src/time-off/domain             |     100 |      100 |     100 |     100 |                                  
+  balance-rules.ts               |     100 |      100 |     100 |     100 |                                  
+ src/time-off/dto                |   94.11 |      100 |       0 |   94.11 |                                  
+  batch-balance-sync.dto.ts      |      90 |      100 |       0 |      90 | 42                               
+  create-time-off-request.dto.ts |     100 |      100 |     100 |     100 |                                  
+ src/time-off/entities           |     100 |       75 |     100 |     100 |                                  
+  employee.entity.ts             |     100 |       75 |     100 |     100 | 25                               
+  time-off-balance.entity.ts     |     100 |       75 |     100 |     100 | 33-36                            
+  time-off-request.entity.ts     |     100 |       75 |     100 |     100 | 37-40                            
+---------------------------------|---------|----------|---------|---------|----------------------------------
+
+================================================================================
+PER-TEST CHECKLIST (same run — all PASSED if exit code above was 0)
+================================================================================
+
+--- Unit (src/**/*.spec.ts) — 12 tests ---
+  PASS  health.controller.spec.ts   » returns ok
+  PASS  time-off.service.spec.ts    » getBalance throws when no cache and syncFromHcm=false
+  PASS  time-off.service.spec.ts    » batchSync upserts balances from HCM corpus payload
+  PASS  time-off.controller.spec.ts » delegates to TimeOffService
+  PASS  hcm.client.spec.ts          » throws when HCM_BASE_URL is missing
+  PASS  hcm.client.spec.ts          » getBalance maps invalid payload to HcmValidationError
+  PASS  hcm.client.spec.ts          » validateDeduction maps 409 to HcmInsufficientBalanceError
+  PASS  balance-rules.spec.ts       » allows deduction when remote balance covers request
+  PASS  balance-rules.spec.ts       » throws when remote balance is insufficient
+  PASS  balance-rules.spec.ts       » throws when requested days not positive
+  PASS  hcm-circuit.service.spec.ts » opens the circuit after repeated transport failures
+  PASS  hcm-circuit.service.spec.ts » when disabled, failures never open the circuit
+
+--- E2E (test/time-off.e2e-spec.ts) — 7 tests ---
+  PASS  » batch sync + cached balance read (no live HCM call)
+  PASS  » rejects invalid batch payload
+  PASS  » creates a request after HCM validation and mirrors HCM balance
+  PASS  » returns 409 when HCM rejects insufficient balance
+  PASS  » idempotency returns the same request
+  PASS  » manager reject refunds in HCM and updates cached balance
+  PASS  » GET /health
+
+--- API scenarios (test/api-scenarios.e2e-spec.ts) — 17 tests ---
+  PASS  » health: returns 200
+  PASS  » batch sync: success 201 and cached GET
+  PASS  » batch sync: empty items → 400
+  PASS  » batch sync: unknown property → 400 (whitelist)
+  PASS  » balance GET: no cache and no HCM sync → 404
+  PASS  » balance GET: syncFromHcm=true → 200 with HCM value
+  PASS  » create request: success 201 pending_manager
+  PASS  » create request: insufficient balance → 409
+  PASS  » create request: missing employeeId → 400
+  PASS  » create request: invalid days (zero) → 400
+  PASS  » create request: idempotency returns same id
+  PASS  » approve: success 201
+  PASS  » approve: unknown id → 404
+  PASS  » approve: already approved → 409
+  PASS  » reject: success 201 and HCM balance restored
+  PASS  » reject: unknown id → 404
+  PASS  » reject: non-pending request → 409
+
+TOTAL AUTOMATED TEST CASES: 36 (12 unit + 7 e2e + 17 scenarios; coverage re-runs unit tests)

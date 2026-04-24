@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { BatchBalanceSyncDto } from './dto/batch-balance-sync.dto';
+import { Employee } from './entities/employee.entity';
 import { TimeOffBalance } from './entities/time-off-balance.entity';
 import { TimeOffRequest } from './entities/time-off-request.entity';
 import { HcmClient } from './hcm.client';
@@ -30,6 +31,12 @@ describe('TimeOffService', () => {
       create: jest.fn((x: Partial<TimeOffRequest>) => x as TimeOffRequest),
     };
 
+    const employeeRepo = {
+      findOne: jest.fn().mockResolvedValue(null),
+      save: jest.fn((x: Employee) => Promise.resolve(x)),
+      create: jest.fn((x: Partial<Employee>) => x as Employee),
+    };
+
     const hcm: Pick<
       HcmClient,
       'getBalance' | 'validateDeduction' | 'refundDeduction'
@@ -42,6 +49,7 @@ describe('TimeOffService', () => {
     const moduleRef: TestingModule = await Test.createTestingModule({
       providers: [
         TimeOffService,
+        { provide: getRepositoryToken(Employee), useValue: employeeRepo },
         { provide: getRepositoryToken(TimeOffBalance), useValue: balanceRepo },
         { provide: getRepositoryToken(TimeOffRequest), useValue: requestRepo },
         { provide: HcmClient, useValue: hcm },

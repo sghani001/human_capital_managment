@@ -1,145 +1,144 @@
 # Technical Requirements Document (TRD) — Time-Off Microservice
 
-## 1. Context and goals
+## Executive summary
 
-ReadyOn (ExampleHR) is the employee-facing system for requesting time off, while an external Human Capital Management (HCM) system remains the **source of truth** for employment and accrual data. Balances change not only due to employee actions (requests) but also due to **independent HCM events** (policy resets, work anniversaries, corrections).
+ReadyOn (ExampleHR) is the employee-facing system for requesting paid time off (PTO). **Human Capital Management (HCM)** systems such as Workday or SAP remain the **system of record** for employment, accruals, and entitlements. This microservice’s job is to:
 
-### Goals
+- Offer **fast reads** of balances and request state from a **local mirror** (SQLite in this reference build).
+- On **submit**, call HCM’s **real-time** APIs so eligibility is never based on stale cache alone.
+- Ingest **batch balance corpora** from HCM (nightly feeds, policy resets, anniversary accruals) and reconcile the mirror **defensively** against concurrent employee activity.
 
-- Provide **fast, accurate balance reads** for employees and **trustworthy validation** for managers.
-- Integrate with HCM using both **real-time** APIs and **batch reconciliation** payloads.
-- Be **defensive** when HCM responses are incomplete, delayed, or inconsistent with local state.
+The implementation uses **NestJS**, **TypeORM + SQLite**, **`@nestjs/axios`** for HCM HTTP, **class-validator** + a global **ValidationPipe** (`employeeId` and `locationId` required on writes), and a **rigorous automated test suite** (unit, Supertest integration/e2e, and scenario tests against an in-process HCM mock).
 
-### Non-goals (for this assessment scope)
+---
 
-- Full authentication/authorization, multi-tenant routing, or HR policy engines.
-- Calendar scheduling, weekends/holidays logic, or partial-day rules.
+## The challenge: data integrity and dual-write
 
-## 2. Personas and user journeys
+### Dual-write (split brain)
 
-### Employee
+Two writers can change “truth” for the same `(employeeId, locationId)` balance:
 
-- View balance for `(employeeId, locationId)`.
-- Submit a time-off request for `N` days.
-- Receive immediate feedback if the request cannot be honored.
+1. **ReadyOn** — employee submits time off; HCM validates and deducts.
+2. **HCM** — policy engine grants accrual, carryover cap adjustment, or correction **without** going through ReadyOn.
 
-### Manager
+If ReadyOn **only** trusted its SQLite mirror, the UI could **over-draft** (show 10 days, HCM already reduced to 6). If ReadyOn **only** proxied HCM on every read, the UI would be **slow** and **fragile** when HCM is unavailable.
 
-- Approve or reject requests that are already **HCM-validated** (so approvals are not blind guesses).
+### Over-draft prevention (this repo)
 
-## 3. Core domain model
+1. **Synchronous path (submit):** Before persisting anything, the service calls **`GET /balances`** on HCM for a fresh snapshot, runs a **pure pre-check** (`assertRemoteCoversDeduction`), then **`POST /time-off/validate`**. Only after HCM accepts does a **single DB transaction** insert/update the request row and refresh the mirror from **`GET /balances` again** (post-deduction authoritative value). If HCM throws, **no request row** is created and **no optimistic local deduction** is applied outside that transaction.
 
-### Dimensions
+2. **Asynchronous path (batch):** `POST /time-off/balances/sync-batch` treats each row as **authoritative** from HCM and upserts the mirror. Concurrent submits still go through HCM first; batch can overwrite cache while a manager is reviewing—production would add **reconciliation jobs** and **alerts** (see alternatives).
 
-Balances are **per employee per location**, matching the assessment constraint.
+3. **Concurrency on the same balance row:** `TimeOffBalance` uses TypeORM **`@VersionColumn()`** optimistic locking; `upsertBalanceFromHcm` **retries** on `OptimisticLockVersionMismatchError` so two batch writers or batch + read are less likely to silently lose updates.
 
-### Entities (conceptual)
+---
 
-- **Balance mirror**: cached `availableDays` plus `lastHcmSyncAt` metadata.
-- **Time-off request**: amount, lifecycle status, optional idempotency key, optional HCM reference.
+## Proposed architecture
 
-### Request lifecycle (implemented)
+### Synchronous path (employee clicks Submit)
 
-1. `pending_manager` — created after successful HCM validation (deduction applied in the mock HCM).
-2. `approved` — manager approval (no additional HCM call in this reference implementation; see alternatives).
-3. `rejected` — manager rejection triggers an HCM **refund** in the mock, then the local mirror is refreshed from HCM.
+1. Optional **idempotency key** → return existing request if present (duplicate-safe UX).
+2. **HCM `getBalance`** → defensive pre-check (also catches “HCM lower than UI thought”).
+3. **HCM `validateDeduction`** → authoritative business rules + deduction in the mock.
+4. **HCM `getBalance` again** → mirror refresh value after deduction.
+5. **Ensure `Employee` catalog row** exists for the worker id (supports explicit Employee entity in the data model).
+6. **DB transaction:** upsert mirror + insert `TimeOffRequest` with status **`pending_manager`**.
 
-## 4. Integration assumptions (HCM)
+### Asynchronous path (HCM batch)
 
-### Real-time APIs (mocked in tests)
+- **Webhook or poller** (out of scope here) delivers a corpus → **`POST /time-off/balances/sync-batch`**.
+- Each item **upserts** `(employeeId, locationId, balanceDays)` and stamps `lastHcmSyncAt`, with optimistic-lock retry on the balance row.
 
-- `GET /balances?employeeId&locationId` → authoritative `balanceDays`.
-- `POST /time-off/validate` → validates and deducts days in the mock; returns `409` when insufficient.
-- `POST /time-off/refund` → adds days back on manager rejection (test mock capability).
+### “Locking” and request state machine
 
-### Batch API (implemented on ReadyOn side)
+| State / mechanism | Role |
+| ----------------- | ---- |
+| **`pending_manager`** | HCM validated; awaiting manager decision. |
+| **`approved` / `rejected`** | Terminal manager outcomes; reject triggers HCM **refund** + mirror refresh in this reference. |
+| **Optimistic lock (`version`)** | Prevents lost updates when the same balance row is updated concurrently. |
+| **Idempotency key (unique)** | Prevents duplicate submits from double-clicks / retries. |
 
-- `POST /time-off/balances/sync-batch` accepts a corpus of balances and upserts local mirrors.
+**Future hardening (not implemented):** explicit states such as `HCM_VALIDATION_FAILED` persisted for audit, **pessimistic** locks for high-contention tenants, or **SAGA / outbox** if HCM succeeds and DB commit fails.
 
-**Important real-world note:** batch sync can temporarily disagree with in-flight requests. Production systems typically combine **versioning**, **reconciliation jobs**, and **explicit reservation** semantics (see alternatives).
+---
 
-## 5. Key engineering challenges
+## HCM client resilience: circuit breaker
 
-### 5.1 Split-brain between cache and HCM
+Repeated **network / 5xx** failures increment a lightweight **circuit** (`HcmCircuitService`). After **`HCM_CIRCUIT_FAILURE_THRESHOLD`** (default 5) failures, the circuit **opens** for **`HCM_CIRCUIT_OPEN_MS`** (default 30s) and `HcmClient` fails fast with **503** so ReadyOn does not hammer a degraded HCM. **Business errors (4xx including 409 insufficient)** do **not** advance the circuit. Set **`HCM_CIRCUIT_ENABLED=false`** to disable (e.g. tests).
 
-Local mirrors drift when:
+---
 
-- HCM grants accruals independently.
-- Requests succeed in HCM but local persistence fails (outbox pattern mitigates this).
-- Batch sync overwrites local values while UI shows stale numbers.
+## Analysis of alternatives
 
-**Mitigations in this repo**
+### Option A: Pure proxy (no local database)
 
-- On request submission: **pre-check** using `getBalance`, then **`validateDeduction`**, then **`getBalance` again** to refresh the mirror to the post-validation authoritative value.
-- Batch sync is treated as **authoritative** for the mirror when HCM sends corpus updates.
+- **Pros:** Always fresh from HCM; no mirror drift.
+- **Cons:** Slow UI; no offline resilience; **total outage** if HCM is down; harder rate limits and caching.
 
-### 5.2 HCM may not always enforce invariants
+### Option B: Local cache + async sync only
 
-We still:
+- **Pros:** Fast reads.
+- **Cons:** **Stale data** and **over-draft** risk unless submit always re-validates against HCM.
 
-- Reject obviously invalid requests via HCM validation.
-- Compare `days` against a fresh HCM snapshot before calling validate.
+### Suggested hybrid (implemented philosophy)
 
-### 5.3 Concurrency and double submission
+- **Serve reads** from SQLite for latency (optional `syncFromHcm=true` to refresh).
+- **Never commit a deduction** without a successful **HCM validate** in the synchronous path.
+- **Batch** overwrites mirror when HCM sends corpus updates; submit path still consults HCM in real time.
 
-**Mitigations**
+---
 
-- Optional `idempotencyKey` on create (unique constraint + duplicate handling).
-- HCM validate is treated as the external guardrail; local DB uniqueness prevents duplicate idempotent writes.
+## Security and design decisions (assessment hooks)
 
-### 5.4 Manager approval vs HCM commits
+| Topic | Approach |
+| ----- | -------- |
+| **Input validation** | `ValidationPipe` (whitelist, forbid unknown fields) + DTOs with `employeeId` / `locationId` / `days` rules. |
+| **Idempotency** | Optional `idempotencyKey` on create; unique constraint + duplicate handling. |
+| **Transactional integrity** | HCM calls **outside** the DB transaction until validate succeeds; then one transaction persists mirror + request. If DB fails after HCM deducts, production needs **compensation / outbox** (documented gap). |
+| **Secrets / transport** | `HCM_BASE_URL` from env; production would add OAuth2 / mTLS, timeouts, and structured logging. |
 
-This reference implementation treats HCM validate as the “commit” for eligibility. In many enterprises, you’d separate **reserve**, **approve**, and **finalize** steps.
+---
 
-## 6. Proposed solution architecture
+## Implementation mapping (repository)
 
-### Service boundaries
+| TRD concept | Code |
+| ----------- | ---- |
+| Employee | `src/time-off/entities/employee.entity.ts` — ensured on batch upsert and submit. |
+| Balance + `locationId` | `TimeOffBalance` (`employeeId`, `locationId`, `availableDays`, `version`). |
+| Time-off request | `TimeOffRequest` + lifecycle statuses. |
+| HCM client | `HcmClient` + `HcmCircuitService`. |
+| Batch sync | `POST /time-off/balances/sync-batch` → `TimeOffService.batchSync`. |
+| Pure balance rules (unit-tested without DB) | `src/time-off/domain/balance-rules.ts`. |
 
-- `TimeOffController` — REST endpoints, DTO validation.
-- `TimeOffService` — orchestration, transactions, defensive ordering.
-- `HcmClient` — HTTP integration, error mapping.
-- `test/hcm-mock-server.ts` — in-process mock HCM with basic balance mutation rules.
+---
 
-### Data store
+## Test strategy and Wizdaa “rigor” scenarios
 
-SQLite via TypeORM for simplicity and portability in the assessment.
+### Unit (`npm test`)
 
-### Security considerations (assessment-level)
+- **Balance rules** without DB: `balance-rules.spec.ts`.
+- **HCM circuit** behavior: `hcm-circuit.service.spec.ts`.
+- **Service / client / controller** with mocks where appropriate.
 
-- Input validation on all write endpoints (`class-validator` + `ValidationPipe`).
-- Do not trust cached balances for final eligibility — always consult HCM for mutations.
-- Configure HCM base URL via `HCM_BASE_URL` (avoid hardcoding secrets; in production use OAuth/mTLS as required).
-- Rate limiting, authn/z, and audit trails are recommended extensions (documented here, not fully implemented).
+### Integration / e2e (`npm run test:e2e`, Supertest + SQLite + HCM mock)
 
-## 7. Alternatives considered
+Mapped to the assessment’s three HCM stories:
 
-### 7.1 Local “available vs reserved” ledger
+1. **HCM success → ReadyOn saves request** — `creates a request after HCM validation and mirrors HCM balance`.
+2. **HCM insufficient → ReadyOn rejects and stays aligned** — `returns 409 when HCM rejects insufficient balance` + defensive pre-check path in scenarios.
+3. **HCM balance changes independently → batch sync updates ReadyOn** — `batch sync + cached balance read` and scenario batch tests.
 
-Maintain `available`, `reserved`, and `used` locally and reconcile with HCM periodically.
+### API scenarios (`npm run test:scenarios`)
 
-- **Pros:** clearer UX for pending requests; easier reasoning during batch sync.
-- **Cons:** more state to reconcile; more complex invariants.
+Broad **success / 400 / 404 / 409** matrix for regression safety.
 
-### 7.2 Outbox + async workers
+### CI
 
-Write an outbox event before/after HCM calls; a worker ensures eventual consistency.
+GitHub Actions **CI** runs build, `lint:ci`, unit, e2e, scenarios, and coverage; artifacts include `coverage/lcov.info`.
 
-- **Pros:** robust under partial failures; better operability.
-- **Cons:** higher complexity; async UX requirements.
+---
 
-### 7.3 Event sourcing for balances
-
-Store accrual/consumption events; derive balances.
-
-- **Pros:** strong auditability.
-- **Cons:** heavier implementation; still needs HCM reconciliation.
-
-### 7.4 GraphQL API
-
-- **Pros:** flexible reads for UI.
-- **Cons:** not required here; REST is sufficient and easy to test.
-
-## 8. API surface (implemented)
+## API surface (implemented)
 
 - `GET /health`
 - `GET /time-off/balances/:employeeId/:locationId?syncFromHcm=true|false`
@@ -147,35 +146,20 @@ Store accrual/consumption events; derive balances.
 - `POST /time-off/requests`
 - `POST /time-off/requests/:id/approve`
 - `POST /time-off/requests/:id/reject`
+- `GET /docs` — Swagger UI
 
-## 9. Test strategy
+---
 
-### Unit tests (`npm test`)
+## Operational notes
 
-- Fast tests with mocked repositories/clients where appropriate.
+- `DB_PATH`, `HCM_BASE_URL`, `SEED_ON_START`, `HCM_MOCK_PORT`, `HCM_CIRCUIT_*` — see `README.md`.
+- **Standalone mock (no build):** `node hcm-mock-server.cjs` at repo root (same HTTP contract as TypeScript mock).
 
-### End-to-end tests (`npm run test:e2e`)
+---
 
-- Boots Nest + SQLite temp file + in-process HCM mock.
-- Covers batch sync, HCM-backed reads, happy path request flow, insufficient balance, idempotency, manager rejection refund, and health.
+## Future work
 
-### API scenario suite (`npm run test:scenarios`)
-
-- Separate Jest config runs `test/api-scenarios.e2e-spec.ts`: many **success / failure / error** cases in one process (health, batch sync, validation `400`, not found `404`, insufficient / wrong-state `409`, approve/reject flows).
-
-### Coverage (`npm run test:cov`)
-
-- CI-friendly regression signal; not a substitute for thoughtful scenario tests.
-
-## 10. Operational notes
-
-- `DB_PATH` selects the SQLite file (default `timeoff.sqlite`).
-- `HCM_BASE_URL` must point to a real HCM integration or a mock server for request flows.
-- **Demo seed:** `npm run seed` (or `SEED_ON_START=true`) loads realistic worker/location balance rows from `src/seed/demo-balances.ts` via the same batch-sync path used for HCM corpus imports.
-
-## 11. Future work (production hardening)
-
-- Authn/z, tenant scoping, audit logs, idempotency keys stored with TTL policies.
-- Strong consistency model for batch vs realtime (scheduled reconciliation, alerting on drift).
-- Structured metrics/tracing around HCM latency and error rates.
-- Migrate SQLite → managed RDBMS; add migrations (disable `synchronize`).
+- Outbox + worker for **HCM success / DB failure** compensation.
+- Pessimistic locking or sharded balance aggregates for **hot keys**.
+- Authn/z, audit trail, rate limits, and multi-tenant isolation.
+- Managed RDBMS + migrations (`synchronize: false`).

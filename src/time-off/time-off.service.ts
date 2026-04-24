@@ -5,9 +5,15 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { QueryFailedError, Repository } from 'typeorm';
+import {
+  OptimisticLockVersionMismatchError,
+  QueryFailedError,
+  Repository,
+} from 'typeorm';
+import { assertRemoteCoversDeduction } from './domain/balance-rules';
 import { BatchBalanceSyncDto } from './dto/batch-balance-sync.dto';
 import { CreateTimeOffRequestDto } from './dto/create-time-off-request.dto';
+import { Employee } from './entities/employee.entity';
 import { TimeOffBalance } from './entities/time-off-balance.entity';
 import { TimeOffRequest } from './entities/time-off-request.entity';
 import {
@@ -19,6 +25,8 @@ import {
 @Injectable()
 export class TimeOffService {
   constructor(
+    @InjectRepository(Employee)
+    private readonly employeeRepo: Repository<Employee>,
     @InjectRepository(TimeOffBalance)
     private readonly balanceRepo: Repository<TimeOffBalance>,
     @InjectRepository(TimeOffRequest)
@@ -83,7 +91,9 @@ export class TimeOffService {
       dto.employeeId,
       dto.locationId,
     );
-    if (dto.days > remoteBefore) {
+    try {
+      assertRemoteCoversDeduction(remoteBefore, dto.days);
+    } catch {
       throw new ConflictException(
         'Insufficient balance according to HCM snapshot (defensive pre-check).',
       );
@@ -111,6 +121,8 @@ export class TimeOffService {
       dto.employeeId,
       dto.locationId,
     );
+
+    await this.ensureEmployee(dto.employeeId);
 
     try {
       const saved = await this.balanceRepo.manager.transaction(async (em) => {
@@ -218,27 +230,60 @@ export class TimeOffService {
     return this.toRequestResponse(req);
   }
 
+  private async ensureEmployee(externalId: string): Promise<void> {
+    const found = await this.employeeRepo.findOne({ where: { externalId } });
+    if (found) {
+      return;
+    }
+    await this.employeeRepo.save(this.employeeRepo.create({ externalId }));
+  }
+
   private async upsertBalanceFromHcm(
     employeeId: string,
     locationId: string,
     balanceDays: number,
   ) {
-    const existing = await this.balanceRepo.findOne({
-      where: { employeeId, locationId },
-    });
+    await this.ensureEmployee(employeeId);
     const now = new Date();
-    if (existing) {
-      existing.availableDays = balanceDays;
-      existing.lastHcmSyncAt = now;
-      return this.balanceRepo.save(existing);
+    const maxAttempts = 5;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const existing = await this.balanceRepo.findOne({
+        where: { employeeId, locationId },
+      });
+      if (existing) {
+        existing.availableDays = balanceDays;
+        existing.lastHcmSyncAt = now;
+        try {
+          return await this.balanceRepo.save(existing);
+        } catch (e) {
+          if (
+            e instanceof OptimisticLockVersionMismatchError &&
+            attempt < maxAttempts - 1
+          ) {
+            continue;
+          }
+          throw e;
+        }
+      }
+      const created = this.balanceRepo.create({
+        employeeId,
+        locationId,
+        availableDays: balanceDays,
+        lastHcmSyncAt: now,
+      });
+      try {
+        return await this.balanceRepo.save(created);
+      } catch (e) {
+        if (
+          e instanceof OptimisticLockVersionMismatchError &&
+          attempt < maxAttempts - 1
+        ) {
+          continue;
+        }
+        throw e;
+      }
     }
-    const created = this.balanceRepo.create({
-      employeeId,
-      locationId,
-      availableDays: balanceDays,
-      lastHcmSyncAt: now,
-    });
-    return this.balanceRepo.save(created);
+    throw new Error('upsertBalanceFromHcm: exceeded retry attempts');
   }
 
   private toBalanceResponse(row: TimeOffBalance) {
